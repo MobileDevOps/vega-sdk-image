@@ -1,0 +1,24 @@
+version: 2
+
+multi-ecosystem-groups:
+  all-dependencies:                 # the single PR; name appears in its title
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    labels:
+      - "dependencies"
+      - "automated"
+
+updates:
+  - package-ecosystem: "docker"
+    directory: "/"
+    patterns: ["*"]
+    multi-ecosystem-group: "all-dependencies"
+    # Ubuntu stays on 24.04: the tar of newer releases fails under x86_64 emulation
+    ignore:
+      - dependency-name: "ubuntu"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    patterns: ["*"]
+    multi-ecosystem-group: "all-dependencies"

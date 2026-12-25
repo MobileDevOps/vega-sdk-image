@@ -1,0 +1,130 @@
+#!/bin/bash
+# Builds the Vega app in the current folder: installs the dependencies and creates the
+# .vpkg packages for all Fire TV architectures.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: vega-build [options] [-- <build arguments>]
+
+Builds the Vega app in the current folder into .vpkg packages.
+
+Options:
+  --release          Build release packages (default)
+  --debug            Build debug packages
+  --script <name>    Script in package.json that builds the app
+                     (default: build:release or build:debug, if it exists)
+  --skip-install     Don't install the dependencies
+  -h, --help         Show this help
+
+Without a script, vega-build runs "react-native build-vega" for React Native apps and
+"vega build" for other Vega projects. Arguments after -- go to that command or script.
+
+Examples:
+  vega-build
+  vega-build --debug
+  vega-build --script build:staging
+  vega-build -- --reset-cache
+USAGE
+}
+
+step() { printf '\n==> %s\n' "$*"; }
+fail() { printf '\nError: %s\n' "$1" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; exit 1; }
+
+type="Release"
+script=""
+install=true
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release) type="Release" ;;
+    --debug) type="Debug" ;;
+    --script) [ $# -gt 1 ] || fail "--script needs a name"; script="$2"; shift ;;
+    --skip-install) install=false ;;
+    -h | --help) usage; exit 0 ;;
+    --) shift; break ;;
+    *) usage >&2; fail "Unknown option: $1" ;;
+  esac
+  shift
+done
+build_args=("$@")
+
+# --- Check the project ------------------------------------------------------------------
+
+project="$PWD"
+[ -f package.json ] || fail "No package.json in $project" \
+  "Run the command in the root folder of your Vega app, and mount it with" \
+  "-v \"\$PWD:/home/mobiledevops/app\" if you use docker run."
+[ -f manifest.toml ] || fail "No manifest.toml in $project, this is not a Vega project" \
+  "Create a new app with: vega project generate --template helloWorld --name MyApp --packageId com.example.myapp"
+
+# Prints the value of a field of package.json, for example "scripts.build"
+package_field() {
+  node -e 'let v = require(process.argv[1]); for (const k of process.argv[2].split(".")) v = v?.[k]; if (v === undefined) process.exit(1); console.log(v)' \
+    "$project/package.json" "$1"
+}
+
+# Lock files can be in a parent folder, if the project is part of a monorepo
+root="$project"
+while [ ! -f "$root/package-lock.json" ] && [ ! -f "$root/yarn.lock" ] && [ ! -f "$root/pnpm-lock.yaml" ]; do
+  if [ "$root" = "/" ]; then root="$project"; break; fi
+  root="$(dirname "$root")"
+done
+if [ -f "$root/pnpm-lock.yaml" ]; then pm="pnpm"
+elif [ -f "$root/yarn.lock" ]; then pm="yarn"
+else pm="npm"; fi
+
+lower_type="$(echo "$type" | tr '[:upper:]' '[:lower:]')"
+if [ -z "$script" ] && package_field "scripts.build:$lower_type" > /dev/null; then
+  script="build:$lower_type"
+fi
+if [ -n "$script" ] && ! package_field "scripts.$script" > /dev/null; then
+  fail "package.json has no script \"$script\""
+fi
+
+finish() {
+  local status=$?
+  # The container runs as root. Give the created files to the owner of the project, so
+  # that they can be changed and deleted on a Linux host.
+  local owner
+  owner="$(stat -c %u:%g "$project")"
+  if [ "$(id -u)" = "0" ] && [ "${owner%%:*}" != "0" ]; then
+    find "$root" -user 0 -exec chown -h "$owner" {} + 2> /dev/null || true
+  fi
+  exit "$status"
+}
+trap finish EXIT
+
+# --- Build ------------------------------------------------------------------------------
+
+if $install; then
+  step "Installing dependencies with $pm"
+  cd "$root"
+  case "$pm" in
+    npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
+    # CI=true: pnpm must not ask before it replaces node_modules
+    pnpm) CI=true pnpm install --frozen-lockfile ;;
+    yarn)
+      if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
+      else yarn install --immutable; fi ;;
+  esac
+  cd "$project"
+fi
+
+if [ -n "$script" ]; then
+  step "Building the app with the script \"$script\""
+  "$pm" run "$script" ${build_args[@]+"${build_args[@]}"}
+elif [ -x node_modules/.bin/react-native ] && package_field "dependencies.@amazon-devices/react-native-kepler" > /dev/null; then
+  step "Building the app with react-native build-vega"
+  node_modules/.bin/react-native build-vega --build-type "$type" ${build_args[@]+"${build_args[@]}"}
+else
+  step "Building the project with vega build"
+  vega build --buildType "$type" ${build_args[@]+"${build_args[@]}"}
+fi
+
+mapfile -t files < <(find build -mindepth 2 -maxdepth 2 -path "build/*-$lower_type/*.vpkg" -type f 2> /dev/null | sort)
+[ ${#files[@]} -gt 0 ] || fail "The build created no .vpkg file in build/<architecture>-$lower_type"
+
+step "Done"
+for file in "${files[@]}"; do
+  printf '%s (%s)\n' "$file" "$(du -h "$file" | cut -f1)"
+done
